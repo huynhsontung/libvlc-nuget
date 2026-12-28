@@ -1,0 +1,331 @@
+From a36e234ce1b04e17af329ef035515088c3158bc5 Mon Sep 17 00:00:00 2001
+From: Bot <bot@example.com>
+Date: Sat, 28 Nov 2026 22:33:34 -0800
+Subject: [PATCH] win32: winstore: add stereo audio tap ring buffer
+
+Add an optional --winstore-audio-tap=<ptr> integer option pointing to a host-allocated lock-free 2-channel stereo float ring buffer (64-byte header + capacity * 2 interleaved float samples).
+
+When enabled, Play() copies or folds linear PCM blocks (FL32, S16N, S32N, FL64) into interleaved stereo float frames with zero locks or allocations on the audio thread. TimeGet() records the latest WASAPI playback delay alongside QPC write timestamps so hosts can synchronize audio visualization to speaker output.
+
+Added for libvlc tag 3.0.24.
+---
+ modules/audio_output/winstore.c | 220 ++++++++++++++++++++++++++++++++
+ 1 file changed, 220 insertions(+)
+
+diff --git a/modules/audio_output/winstore.c b/modules/audio_output/winstore.c
+index 5a649e3634..140b5f891a 100644
+--- a/modules/audio_output/winstore.c
++++ b/modules/audio_output/winstore.c
+@@ -29,6 +29,7 @@
+ #include <audiopolicy.h>
+ 
+ #include <vlc_common.h>
++#include <vlc_atomic.h>
+ #include <vlc_plugin.h>
+ #include <vlc_aout.h>
+ #include <vlc_charset.h> // ToWide
+@@ -41,6 +42,37 @@
+ DEFINE_GUID (GUID_VLC_AUD_OUT, 0x4533f59d, 0x59ee, 0x00c6,
+    0xad, 0xb2, 0xc6, 0x8b, 0x50, 0x1a, 0x66, 0x55);
+ 
++#define WINSTORE_AUDIO_TAP_VERSION 1
++
++typedef enum winstore_audio_tap_state_t
++{
++    WINSTORE_AUDIO_TAP_STOPPED = 0,
++    WINSTORE_AUDIO_TAP_PLAYING = 1,
++    WINSTORE_AUDIO_TAP_PAUSED  = 2,
++} winstore_audio_tap_state_t;
++
++/* Shared lock-free stereo ring buffer allocated by the host and passed via
++ * --winstore-audio-tap=<ptr>. Header is 64 bytes followed by capacity * 2
++ * interleaved float samples [L0, R0, L1, R1, ...] in [-1.0, 1.0]. */
++typedef struct winstore_audio_tap_t
++{
++    uint32_t version;                  /* must be WINSTORE_AUDIO_TAP_VERSION */
++    uint32_t capacity;                 /* power-of-2 stereo frame count */
++    atomic_uint_least32_t enabled;     /* host sets 1 to capture, 0 to skip */
++    atomic_uint_least32_t state;       /* winstore_audio_tap_state_t */
++    atomic_uint_least32_t generation;  /* bumped on start / flush / stop */
++    atomic_uint_least32_t sample_rate; /* current stream sample rate (Hz) */
++    atomic_uint_least32_t channels;    /* source channel count (informational) */
++    atomic_uint_least32_t write_index; /* monotonic stereo frames written */
++    atomic_int_least64_t  delay_us;    /* latest WASAPI delay in microseconds */
++    atomic_int_least64_t  write_qpc;   /* QPC tick of last write */
++    uint32_t reserved[4];              /* padding to 64 bytes */
++    float samples[];                   /* capacity * 2 interleaved stereo floats */
++} winstore_audio_tap_t;
++
++static_assert(sizeof(winstore_audio_tap_t) == 64,
++              "winstore_audio_tap_t header must be 64 bytes");
++
+ static void EnterMTA(void)
+ {
+     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+@@ -64,6 +96,11 @@ struct aout_sys_t
+ 
+     float gain;
+ 
++    winstore_audio_tap_t *tap;
++    vlc_fourcc_t tap_format;
++    uint8_t tap_channels;
++    bool tap_linear;
++
+     // IActivateAudioInterfaceCompletionHandler interface
+     IActivateAudioInterfaceCompletionHandler client_locator;
+     vlc_sem_t async_completed;
+@@ -352,6 +389,129 @@ done:
+     return SUCCEEDED(hr) ? 0 : -1;
+ }
+ 
++static inline float TapReadSample(const void *buf, size_t idx, vlc_fourcc_t fmt)
++{
++    switch (fmt)
++    {
++    case VLC_CODEC_FL32:
++        return ((const float *)buf)[idx];
++    case VLC_CODEC_S16N:
++        return ((const int16_t *)buf)[idx] * (1.0f / 32768.0f);
++    case VLC_CODEC_S32N:
++        return (float)(((const int32_t *)buf)[idx] * (1.0 / 2147483648.0));
++    case VLC_CODEC_FL64:
++        return (float)((const double *)buf)[idx];
++    default:
++        return 0.0f;
++    }
++}
++
++static void TapWriteStereo(aout_sys_t *sys, const block_t *block)
++{
++    winstore_audio_tap_t *tap = sys->tap;
++    if (tap == NULL || !sys->tap_linear ||
++        atomic_load_explicit(&tap->enabled, memory_order_relaxed) == 0)
++        return;
++
++    size_t sample_size;
++    vlc_fourcc_t fmt = sys->tap_format;
++    switch (fmt)
++    {
++    case VLC_CODEC_FL32:
++    case VLC_CODEC_S32N:
++        sample_size = 4;
++        break;
++    case VLC_CODEC_S16N:
++        sample_size = 2;
++        break;
++    case VLC_CODEC_FL64:
++        sample_size = 8;
++        break;
++    default:
++        return;
++    }
++
++    size_t ch = sys->tap_channels;
++    size_t n = block->i_nb_samples;
++    if (ch == 0 || n == 0 || block->p_buffer == NULL)
++        return;
++
++    size_t avail = block->i_buffer / (ch * sample_size);
++    if (n > avail)
++        n = avail;
++    if (n == 0)
++        return;
++
++    uint32_t cap = tap->capacity;
++    uint32_t mask = cap - 1;
++    uint32_t w = atomic_load_explicit(&tap->write_index, memory_order_relaxed);
++    size_t src_offset = 0;
++
++    if (n > cap)
++    {
++        src_offset = n - cap;
++        w += (uint32_t)src_offset;
++        n = cap;
++    }
++
++    if (fmt == VLC_CODEC_FL32 && ch == 2)
++    {
++        const float *src = (const float *)block->p_buffer + src_offset * 2;
++        uint32_t pos = w & mask;
++        size_t first = cap - pos;
++        if (first > n)
++            first = n;
++        memcpy(&tap->samples[pos * 2], src, first * 2 * sizeof(float));
++        if (n > first)
++            memcpy(&tap->samples[0], src + first * 2, (n - first) * 2 * sizeof(float));
++    }
++    else
++    {
++        const void *buf = block->p_buffer;
++        float scale = ch > 2 ? (2.0f / (float)ch) : 1.0f;
++        for (size_t i = 0; i < n; i++)
++        {
++            size_t base = (src_offset + i) * ch;
++            float l, r;
++            if (ch == 1)
++            {
++                l = r = TapReadSample(buf, base, fmt);
++            }
++            else if (ch == 2)
++            {
++                l = TapReadSample(buf, base, fmt);
++                r = TapReadSample(buf, base + 1, fmt);
++            }
++            else
++            {
++                l = 0.0f;
++                r = 0.0f;
++                for (size_t c = 0; c + 1 < ch; c += 2)
++                {
++                    l += TapReadSample(buf, base + c, fmt);
++                    r += TapReadSample(buf, base + c + 1, fmt);
++                }
++                if (ch & 1)
++                {
++                    float m = TapReadSample(buf, base + ch - 1, fmt) * 0.5f;
++                    l += m;
++                    r += m;
++                }
++                l *= scale;
++                r *= scale;
++            }
++            uint32_t pos = (w + (uint32_t)i) & mask;
++            tap->samples[pos * 2]     = l;
++            tap->samples[pos * 2 + 1] = r;
++        }
++    }
++
++    LARGE_INTEGER qpc;
++    if (QueryPerformanceCounter(&qpc))
++        atomic_store_explicit(&tap->write_qpc, qpc.QuadPart, memory_order_relaxed);
++    atomic_store_explicit(&tap->write_index, w + (uint32_t)n, memory_order_release);
++}
++
+ static int TimeGet(audio_output_t *aout, vlc_tick_t *restrict delay)
+ {
+     aout_sys_t *sys = aout->sys;
+@@ -363,6 +523,9 @@ static int TimeGet(audio_output_t *aout, vlc_tick_t *restrict delay)
+     hr = aout_stream_TimeGet(sys->stream, delay);
+     LeaveMTA();
+ 
++    if (SUCCEEDED(hr) && sys->tap != NULL)
++        atomic_store_explicit(&sys->tap->delay_us, *delay, memory_order_relaxed);
++
+     return SUCCEEDED(hr) ? 0 : -1;
+ }
+ 
+@@ -375,6 +538,8 @@ static void Play(audio_output_t *aout, block_t *block)
+         return;
+     }
+ 
++    TapWriteStereo(sys, block);
++
+     EnterMTA();
+     HRESULT hr = aout_stream_Play(sys->stream, block);
+     LeaveMTA();
+@@ -388,6 +553,11 @@ static void Pause(audio_output_t *aout, bool paused, vlc_tick_t date)
+     if( unlikely( sys->client == NULL ) )
+         return;
+ 
++    if (sys->tap != NULL)
++        atomic_store_explicit(&sys->tap->state,
++                              paused ? WINSTORE_AUDIO_TAP_PAUSED : WINSTORE_AUDIO_TAP_PLAYING,
++                              memory_order_release);
++
+     EnterMTA();
+     HRESULT hr = aout_stream_Pause(sys->stream, paused);
+     LeaveMTA();
+@@ -402,6 +572,12 @@ static void Flush(audio_output_t *aout, bool wait)
+     if( unlikely( sys->client == NULL ) )
+         return;
+ 
++    if (!wait && sys->tap != NULL)
++    {
++        atomic_store_explicit(&sys->tap->delay_us, 0, memory_order_relaxed);
++        atomic_fetch_add_explicit(&sys->tap->generation, 1, memory_order_release);
++    }
++
+     EnterMTA();
+     HRESULT hr = aout_stream_Flush(sys->stream, wait);
+     LeaveMTA();
+@@ -563,6 +739,18 @@ static int Start(audio_output_t *aout, audio_sample_format_t *restrict fmt)
+     assert (sys->stream == NULL);
+     sys->stream = s;
+     aout_GainRequest(aout, sys->gain);
++
++    sys->tap_format = fmt->i_format;
++    sys->tap_channels = fmt->i_channels;
++    sys->tap_linear = AOUT_FMT_LINEAR(fmt);
++    if (sys->tap != NULL)
++    {
++        atomic_store_explicit(&sys->tap->sample_rate, fmt->i_rate, memory_order_relaxed);
++        atomic_store_explicit(&sys->tap->channels, fmt->i_channels, memory_order_relaxed);
++        atomic_store_explicit(&sys->tap->delay_us, 0, memory_order_relaxed);
++        atomic_store_explicit(&sys->tap->state, WINSTORE_AUDIO_TAP_PLAYING, memory_order_relaxed);
++        atomic_fetch_add_explicit(&sys->tap->generation, 1, memory_order_release);
++    }
+     return 0;
+ }
+ 
+@@ -572,6 +760,13 @@ static void Stop(audio_output_t *aout)
+ 
+     assert (sys->stream != NULL);
+ 
++    if (sys->tap != NULL)
++    {
++        atomic_store_explicit(&sys->tap->state, WINSTORE_AUDIO_TAP_STOPPED, memory_order_relaxed);
++        atomic_store_explicit(&sys->tap->delay_us, 0, memory_order_relaxed);
++        atomic_fetch_add_explicit(&sys->tap->generation, 1, memory_order_release);
++    }
++
+     EnterMTA();
+     vlc_module_unload(sys->stream, sys->module, aout_stream_Stop, sys->stream);
+     LeaveMTA();
+@@ -611,6 +806,23 @@ static int Open(vlc_object_t *obj)
+     sys->client_locator = (IActivateAudioInterfaceCompletionHandler) { &MMDeviceLocator_vtable };
+     sys->gain = 1.f;
+ 
++    sys->tap = NULL;
++    sys->tap_format = 0;
++    sys->tap_channels = 0;
++    sys->tap_linear = false;
++    winstore_audio_tap_t *tap =
++        (winstore_audio_tap_t *)(uintptr_t)var_InheritInteger(obj, "winstore-audio-tap");
++    if (tap != NULL)
++    {
++        if (tap->version == WINSTORE_AUDIO_TAP_VERSION &&
++            tap->capacity > 0 && (tap->capacity & (tap->capacity - 1)) == 0)
++            sys->tap = tap;
++        else
++            msg_Warn(obj, "Ignoring invalid winstore-audio-tap buffer "
++                     "(version=%"PRIu32", capacity=%"PRIu32")",
++                     tap->version, tap->capacity);
++    }
++
+     aout->sys = sys;
+     sys->stream = NULL;
+     sys->client = NULL;
+@@ -631,6 +843,12 @@ static void Close(vlc_object_t *obj)
+     audio_output_t *aout = (audio_output_t *)obj;
+     aout_sys_t *sys = aout->sys;
+ 
++    if (sys->tap != NULL)
++    {
++        atomic_store_explicit(&sys->tap->state, WINSTORE_AUDIO_TAP_STOPPED, memory_order_relaxed);
++        atomic_fetch_add_explicit(&sys->tap->generation, 1, memory_order_release);
++    }
++
+     if(sys->client != NULL)
+         IAudioClient_Release(sys->client);
+ 
+@@ -652,5 +870,7 @@ vlc_module_begin()
+     set_category(CAT_AUDIO)
+     set_subcategory(SUBCAT_AUDIO_AOUT)
+     add_shortcut("wasapi")
++    add_integer("winstore-audio-tap", 0, NULL, NULL, true)
++        change_private()
+     set_callbacks(Open, Close)
+ vlc_module_end()
+-- 
+2.55.0.windows.5
+

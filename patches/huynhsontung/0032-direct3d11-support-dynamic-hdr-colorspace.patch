@@ -1,0 +1,549 @@
+From c0bb2df3324007d922109000a9d452f1f9aecc57 Mon Sep 17 00:00:00 2001
+From: Bot <bot@example.com>
+Date: Mon, 28 Dec 2026 08:50:12 -0700
+Subject: [PATCH] direct3d11: support dynamic WinRT display colorspace and HDR
+ metadata cleanup
+
+Read an optional DXGI_COLOR_SPACE_TYPE value from the WinRT IDXGISwapChain
+via GUID_SWAPCHAIN_DISPLAY_COLORSPACE private data so UWP hosts can report
+the active monitor's HDR state (handling multi-monitor setups, window moves
+between SDR and HDR displays, hybrid GPUs, and live HDR toggles).
+
+When the display color space changes during playback in auto/generate HDR
+mode, re-run D3D11SetColorSpace(), recompile the main and SPU pixel
+shaders, invalidate cached subtitle quads before releasing the old SPU
+shader, and update luminance scale and color transform constant buffers.
+
+Also:
+- Refresh stale IDXGIFactory instances (via IsCurrent()) in GetDXGIOutput()
+  for UWP when falling back to DXGI output enumeration.
+- Fix canHandleConversion() so TRANSFER_FUNC_SRGB targets are accepted
+  (color_spaces[] maps gamma:22 to TRANSFER_FUNC_SRGB, not BT.709).
+- Verify CheckColorSpaceSupport() before adopting the screen color space.
+- Log color_spaces[best].name when SetColorSpace1() fails.
+- Guard FillColorTransform() primaries lookup against uninitialized entries.
+- Clear HDR10 metadata when leaving ST.2084 output and on Direct3D11Close()
+  so metadata does not leak onto a reused UWP swap chain.
+---
+ modules/video_output/win32/d3d11_quad.c | 133 +++++++++-----
+ modules/video_output/win32/d3d11_quad.h |   5 +
+ modules/video_output/win32/direct3d11.c | 220 +++++++++++++++++++++---
+ 3 files changed, 287 insertions(+), 71 deletions(-)
+
+diff --git a/modules/video_output/win32/d3d11_quad.c b/modules/video_output/win32/d3d11_quad.c
+index 2defd4445d..226790f3a0 100644
+--- a/modules/video_output/win32/d3d11_quad.c
++++ b/modules/video_output/win32/d3d11_quad.c
+@@ -807,47 +807,18 @@ static void GetPrimariesTransform(FLOAT Primaries[4*4], video_color_primaries_t
+         Primaries[j + 3*4] = j == 3;
+ }
+ 
+-#undef D3D11_SetupQuad
+-int D3D11_SetupQuad(vlc_object_t *o, d3d11_device_t *d3d_dev, const video_format_t *fmt, d3d_quad_t *quad,
+-                    const display_info_t *displayFormat, const RECT *output,
+-                    ID3D11VertexShader *d3dvertexShader, ID3D11InputLayout *pVertexLayout,
+-                    video_projection_mode_t projection, video_orientation_t orientation)
++static void FillColorTransform(PS_COLOR_TRANSFORM *colorspace,
++                               const d3d_format_t *formatInfo,
++                               const video_format_t *fmt,
++                               const display_info_t *displayFormat)
+ {
+-    HRESULT hr;
+-    const bool RGB_shader = IsRGBShader(quad->formatInfo);
+-
+-    quad->shaderConstants.LuminanceScale = (float)displayFormat->luminance_peak / GetFormatLuminance(o, fmt);
+-
+-    /* pixel shader constant buffer */
+-    quad->shaderConstants.Opacity = 1.0;
+-    if (fmt->i_visible_width == fmt->i_width)
+-        quad->shaderConstants.BoundaryX = 1.0; /* let texture clamping happen */
+-    else
+-        quad->shaderConstants.BoundaryX = (FLOAT) (fmt->i_visible_width - 1) / fmt->i_width;
+-    if (fmt->i_visible_height == fmt->i_height)
+-        quad->shaderConstants.BoundaryY = 1.0; /* let texture clamping happen */
+-    else
+-        quad->shaderConstants.BoundaryY = (FLOAT) (fmt->i_visible_height - 1) / fmt->i_height;
+-
+-    static_assert((sizeof(PS_CONSTANT_BUFFER)%16)==0,"Constant buffers require 16-byte alignment");
+-    D3D11_BUFFER_DESC constantDesc = {
+-        .Usage = D3D11_USAGE_DYNAMIC,
+-        .ByteWidth = sizeof(PS_CONSTANT_BUFFER),
+-        .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
+-        .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
+-    };
+-    D3D11_SUBRESOURCE_DATA constantInit = { .pSysMem = &quad->shaderConstants };
+-    hr = ID3D11Device_CreateBuffer(d3d_dev->d3ddevice, &constantDesc, &constantInit, &quad->pPixelShaderConstants[0]);
+-    if(FAILED(hr)) {
+-        msg_Err(o, "Could not create the pixel shader constant buffer. (hr=0x%lX)", hr);
+-        goto error;
+-    }
++    const bool RGB_shader = IsRGBShader(formatInfo);
+ 
+     FLOAT itu_black_level = 0.f;
+     FLOAT itu_achromacy   = 0.f;
+     if (!RGB_shader)
+     {
+-        switch (quad->formatInfo->bitsPerChannel)
++        switch (formatInfo->bitsPerChannel)
+         {
+         case 8:
+             /* Rec. ITU-R BT.709-6 §4.6 */
+@@ -902,9 +873,8 @@ int D3D11_SetupQuad(vlc_object_t *o, d3d11_device_t *d3d_dev, const video_format
+                        0.f,              0.f,              0.f, 1.f,
+     };
+ 
+-    PS_COLOR_TRANSFORM colorspace;
+-
+-    memcpy(colorspace.WhitePoint, IDENTITY_4X4, sizeof(colorspace.WhitePoint));
++    memcpy(colorspace->WhitePoint, IDENTITY_4X4, sizeof(colorspace->WhitePoint));
++    memcpy(colorspace->Primaries, IDENTITY_4X4, sizeof(colorspace->Primaries));
+ 
+     const FLOAT *ppColorspace;
+     if (RGB_shader)
+@@ -929,19 +899,94 @@ int D3D11_SetupQuad(vlc_object_t *o, d3d11_device_t *d3d_dev, const video_format
+                 break;
+         }
+         /* all matrices work in studio range and output in full range */
+-        colorspace.WhitePoint[0*4 + 3] = -itu_black_level;
+-        colorspace.WhitePoint[1*4 + 3] = -itu_achromacy;
+-        colorspace.WhitePoint[2*4 + 3] = -itu_achromacy;
++        colorspace->WhitePoint[0*4 + 3] = -itu_black_level;
++        colorspace->WhitePoint[1*4 + 3] = -itu_achromacy;
++        colorspace->WhitePoint[2*4 + 3] = -itu_achromacy;
+     }
+ 
+-    memcpy(colorspace.Colorspace, ppColorspace, sizeof(colorspace.Colorspace));
++    memcpy(colorspace->Colorspace, ppColorspace, sizeof(colorspace->Colorspace));
+ 
+     if (fmt->primaries != displayFormat->colorspace->primaries)
+     {
+-        GetPrimariesTransform(colorspace.Primaries, fmt->primaries,
+-                              displayFormat->colorspace->primaries);
++        switch (fmt->primaries)
++        {
++        case COLOR_PRIMARIES_BT601_525:
++        case COLOR_PRIMARIES_BT601_625:
++        case COLOR_PRIMARIES_BT709:
++        case COLOR_PRIMARIES_BT2020:
++        case COLOR_PRIMARIES_DCI_P3:
++        case COLOR_PRIMARIES_FCC1953:
++            GetPrimariesTransform(colorspace->Primaries, fmt->primaries,
++                                  displayFormat->colorspace->primaries);
++            break;
++        default:
++            break;
++        }
++    }
++}
++
++#undef D3D11_UpdateQuadColorTransform
++bool D3D11_UpdateQuadColorTransform(vlc_object_t *o, d3d11_device_t *d3d_dev, d3d_quad_t *quad,
++                                    const video_format_t *fmt, const display_info_t *displayFormat)
++{
++    if (unlikely(quad->pPixelShaderConstants[1] == NULL))
++        return false;
++
++    D3D11_MAPPED_SUBRESOURCE mappedResource;
++    HRESULT hr = ID3D11DeviceContext_Map(d3d_dev->d3dcontext,
++                                         (ID3D11Resource *)quad->pPixelShaderConstants[1],
++                                         0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource);
++    if (FAILED(hr))
++    {
++        msg_Err(o, "Failed to lock the picture color transform constants (hr=0x%lX)", hr);
++        return false;
+     }
+ 
++    FillColorTransform((PS_COLOR_TRANSFORM *)mappedResource.pData,
++                       quad->formatInfo, fmt, displayFormat);
++    ID3D11DeviceContext_Unmap(d3d_dev->d3dcontext,
++                              (ID3D11Resource *)quad->pPixelShaderConstants[1], 0);
++    return true;
++}
++
++#undef D3D11_SetupQuad
++int D3D11_SetupQuad(vlc_object_t *o, d3d11_device_t *d3d_dev, const video_format_t *fmt, d3d_quad_t *quad,
++                    const display_info_t *displayFormat, const RECT *output,
++                    ID3D11VertexShader *d3dvertexShader, ID3D11InputLayout *pVertexLayout,
++                    video_projection_mode_t projection, video_orientation_t orientation)
++{
++    HRESULT hr;
++
++    quad->shaderConstants.LuminanceScale = (float)displayFormat->luminance_peak / GetFormatLuminance(o, fmt);
++
++    /* pixel shader constant buffer */
++    quad->shaderConstants.Opacity = 1.0;
++    if (fmt->i_visible_width == fmt->i_width)
++        quad->shaderConstants.BoundaryX = 1.0; /* let texture clamping happen */
++    else
++        quad->shaderConstants.BoundaryX = (FLOAT) (fmt->i_visible_width - 1) / fmt->i_width;
++    if (fmt->i_visible_height == fmt->i_height)
++        quad->shaderConstants.BoundaryY = 1.0; /* let texture clamping happen */
++    else
++        quad->shaderConstants.BoundaryY = (FLOAT) (fmt->i_visible_height - 1) / fmt->i_height;
++
++    static_assert((sizeof(PS_CONSTANT_BUFFER)%16)==0,"Constant buffers require 16-byte alignment");
++    D3D11_BUFFER_DESC constantDesc = {
++        .Usage = D3D11_USAGE_DYNAMIC,
++        .ByteWidth = sizeof(PS_CONSTANT_BUFFER),
++        .BindFlags = D3D11_BIND_CONSTANT_BUFFER,
++        .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
++    };
++    D3D11_SUBRESOURCE_DATA constantInit = { .pSysMem = &quad->shaderConstants };
++    hr = ID3D11Device_CreateBuffer(d3d_dev->d3ddevice, &constantDesc, &constantInit, &quad->pPixelShaderConstants[0]);
++    if(FAILED(hr)) {
++        msg_Err(o, "Could not create the pixel shader constant buffer. (hr=0x%lX)", hr);
++        goto error;
++    }
++
++    PS_COLOR_TRANSFORM colorspace;
++    FillColorTransform(&colorspace, quad->formatInfo, fmt, displayFormat);
++
+     constantInit.pSysMem = &colorspace;
+ 
+     static_assert((sizeof(PS_COLOR_TRANSFORM)%16)==0,"Constant buffers require 16-byte alignment");
+diff --git a/modules/video_output/win32/d3d11_quad.h b/modules/video_output/win32/d3d11_quad.h
+index 6297a23042..1fabb405a4 100644
+--- a/modules/video_output/win32/d3d11_quad.h
++++ b/modules/video_output/win32/d3d11_quad.h
+@@ -88,4 +88,9 @@ void D3D11_UpdateQuadOpacity(vlc_object_t *, d3d11_device_t *, d3d_quad_t *, flo
+ void D3D11_UpdateQuadLuminanceScale(vlc_object_t *, d3d11_device_t *, d3d_quad_t *, float luminanceScale);
+ #define D3D11_UpdateQuadLuminanceScale(a,b,c,d)  D3D11_UpdateQuadLuminanceScale(VLC_OBJECT(a),b,c,d)
+ 
++bool D3D11_UpdateQuadColorTransform(vlc_object_t *, d3d11_device_t *, d3d_quad_t *,
++                                    const video_format_t *, const display_info_t *);
++#define D3D11_UpdateQuadColorTransform(a,b,c,d,e) \
++    D3D11_UpdateQuadColorTransform(VLC_OBJECT(a),b,c,d,e)
++
+ #endif /* VLC_D3D11_QUAD_H */
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index 1eb8b326b3..9823932003 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -63,6 +63,7 @@
+ DEFINE_GUID(GUID_SWAPCHAIN_WIDTH,  0xf1b59347, 0x1643, 0x411a, 0xad, 0x6b, 0xc7, 0x80, 0x17, 0x7a, 0x06, 0xb6);
+ DEFINE_GUID(GUID_SWAPCHAIN_HEIGHT, 0x6ea976a0, 0x9d60, 0x4bb7, 0xa5, 0xa9, 0x7d, 0xd1, 0x18, 0x7f, 0xc9, 0xbd);
+ DEFINE_GUID(GUID_SWAPCHAIN_TRANSFORM, 0x8b4c9e21, 0x7f3a, 0x4d62, 0x9c, 0x1e, 0x54, 0xa8, 0x3b, 0x90, 0xe2, 0x71);
++DEFINE_GUID(GUID_SWAPCHAIN_DISPLAY_COLORSPACE, 0x3b7f2c14, 0x9e4a, 0x4d85, 0xb6, 0x1c, 0x72, 0xe8, 0x05, 0x4a, 0x91, 0xd3);
+ 
+ static int  Open(vlc_object_t *);
+ static void Close(vlc_object_t *);
+@@ -185,6 +186,8 @@ struct vout_display_sys_t
+     // HDR mode
+     enum d3d11_hdr           hdrMode;
+     struct d3d11_tonemapper  *tonemapProc;
++    bool                     has_winrt_display_colorspace;
++    DXGI_COLOR_SPACE_TYPE    winrt_display_colorspace;
+ };
+ 
+ #define RECTWidth(r)   (int)((r).right - (r).left)
+@@ -211,6 +214,7 @@ static int Direct3D11MapSubpicture(vout_display_t *, int *, picture_t ***, subpi
+ 
+ static void SetQuadVSProjection(vout_display_t *, d3d_quad_t *, const vlc_viewpoint_t *);
+ static void UpdatePicQuadPosition(vout_display_t *);
++static void D3D11SetColorSpace(vout_display_t *);
+ 
+ static int Control(vout_display_t *, int, va_list);
+ static void Manage(vout_display_t *vd);
+@@ -344,6 +348,98 @@ static bool UpdateWinRTTransform(vout_display_t *vd)
+     return true;
+ }
+ 
++static bool GetWinRTDisplayColorSpace(const vout_display_sys_t *sys, DXGI_COLOR_SPACE_TYPE *out)
++{
++    if (sys->sys.pf_GetWindowSize != GetWinRTSize || !sys->dxgiswapChain)
++        return false;
++
++    uint32_t raw_colorspace;
++    UINT dataSize = sizeof(raw_colorspace);
++    HRESULT hr = IDXGISwapChain_GetPrivateData(sys->dxgiswapChain,
++                                               &GUID_SWAPCHAIN_DISPLAY_COLORSPACE,
++                                               &dataSize, &raw_colorspace);
++    if (FAILED(hr) || dataSize != sizeof(raw_colorspace))
++        return false;
++
++    *out = (DXGI_COLOR_SPACE_TYPE)raw_colorspace;
++    return true;
++}
++
++static void UpdateWinRTDisplayColorSpace(vout_display_t *vd)
++{
++    vout_display_sys_t *sys = vd->sys;
++    if (sys->hdrMode != hdr_Auto && sys->hdrMode != hdr_Fake)
++        return;
++
++    DXGI_COLOR_SPACE_TYPE display_cs;
++    if (!GetWinRTDisplayColorSpace(sys, &display_cs))
++        return;
++
++    if (sys->has_winrt_display_colorspace && sys->winrt_display_colorspace == display_cs)
++        return;
++
++    const dxgi_color_space *old_csp = sys->display.colorspace;
++    unsigned old_peak = sys->display.luminance_peak;
++    D3D11SetColorSpace(vd);
++
++    if (sys->display.colorspace == old_csp && sys->display.luminance_peak == old_peak)
++        return;
++
++    ID3D11PixelShader *new_pixel_shader = NULL;
++    HRESULT hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->legacy_shader, &sys->d3d_dev,
++                                          sys->picQuad.formatInfo, &sys->display,
++                                          sys->quad_fmt.transfer, sys->quad_fmt.primaries,
++                                          sys->quad_fmt.b_color_range_full,
++                                          &new_pixel_shader);
++    if (SUCCEEDED(hr))
++    {
++        if (sys->picQuad.d3dpixelShader)
++            ID3D11PixelShader_Release(sys->picQuad.d3dpixelShader);
++        sys->picQuad.d3dpixelShader = new_pixel_shader;
++    }
++    else
++    {
++        msg_Err(vd, "Failed to recompile the pixel shader. (hr=0x%lX)", hr);
++    }
++
++    if (sys->d3dregion_format != NULL)
++    {
++        ID3D11PixelShader *new_spu_shader = NULL;
++        hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->legacy_shader, &sys->d3d_dev,
++                                      sys->d3dregion_format, &sys->display,
++                                      TRANSFER_FUNC_SRGB, COLOR_PRIMARIES_SRGB, true,
++                                      &new_spu_shader);
++        if (SUCCEEDED(hr))
++        {
++            /* Cached subtitle quads hold a non-owning pointer to pSPUPixelShader. */
++            Direct3D11DeleteRegions(sys->d3dregion_count, sys->d3dregions);
++            sys->d3dregion_count = 0;
++            sys->d3dregions      = NULL;
++            if (sys->pSPUPixelShader)
++                ID3D11PixelShader_Release(sys->pSPUPixelShader);
++            sys->pSPUPixelShader = new_spu_shader;
++        }
++        else
++        {
++            msg_Err(vd, "Failed to recompile the SPU pixel shader. (hr=0x%lX)", hr);
++        }
++    }
++
++    d3d11_device_lock(&sys->d3d_dev);
++    if (sys->picQuad.pPixelShaderConstants[0])
++    {
++        D3D11_UpdateQuadLuminanceScale(vd, &sys->d3d_dev, &sys->picQuad,
++                                       (float)sys->display.luminance_peak /
++                                       GetFormatLuminance(VLC_OBJECT(vd), &sys->quad_fmt));
++    }
++    if (sys->picQuad.pPixelShaderConstants[1])
++    {
++        D3D11_UpdateQuadColorTransform(vd, &sys->d3d_dev, &sys->picQuad,
++                                       &sys->quad_fmt, &sys->display);
++    }
++    d3d11_device_unlock(&sys->d3d_dev);
++}
++
+ static int OpenCoreW(vout_display_t *vd)
+ {
+     IDXGISwapChain1* dxgiswapChain  = (void*)var_InheritInteger(vd, "winrt-swapchain");
+@@ -1062,6 +1158,7 @@ static void Manage(vout_display_t *vd)
+     RECT before_dest_clipped = sys->sys.rect_dest_clipped;
+     RECT before_dest         = sys->sys.rect_dest;
+     bool orientation_changed = UpdateWinRTTransform(vd);
++    UpdateWinRTDisplayColorSpace(vd);
+ 
+     if (orientation_changed)
+         UpdateRects(vd, NULL, true);
+@@ -1310,7 +1407,7 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+     {
+         D3D11_UpdateQuadLuminanceScale(vd, &sys->d3d_dev, &sys->picQuad, (float)sys->display.luminance_peak / GetFormatLuminance(VLC_OBJECT(vd), &picture->format));
+ 
+-        if (sys->dxgiswapChain4)
++        if (sys->dxgiswapChain4 && sys->display.colorspace->transfer == TRANSFER_FUNC_SMPTE_ST2084)
+         {
+             DXGI_HDR_METADATA_HDR10 hdr10 = {0};
+             hdr10.GreenPrimary[0] = picture->format.mastering.primaries[0];
+@@ -1469,18 +1566,16 @@ static const dxgi_color_space color_spaces[] = {
+ #undef DXGIMAP
+ };
+ 
+-#ifdef HAVE_DXGI1_6_H
+ static bool canHandleConversion(const dxgi_color_space *src, const dxgi_color_space *dst)
+ {
+     if (src == dst)
+         return true;
+     if (src->primaries == COLOR_PRIMARIES_BT2020)
+         return true; /* we can convert BT2020 to 2020 or 709 */
+-    if (dst->transfer == TRANSFER_FUNC_BT709)
+-        return true; /* we can handle anything to 709 */
++    if (dst->transfer == TRANSFER_FUNC_BT709 || dst->transfer == TRANSFER_FUNC_SRGB)
++        return true; /* we can handle anything to 709/sRGB */
+     return false; /* let Windows do the rest */
+ }
+-#endif
+ 
+ static IDXGIOutput *GetDXGIOutput(IDXGISwapChain1 *dxgiswapChain, d3d11_device_t *d3d_dev)
+ {
+@@ -1490,6 +1585,40 @@ static IDXGIOutput *GetDXGIOutput(IDXGISwapChain1 *dxgiswapChain, d3d11_device_t
+         // GetContainingOutput fails in UWP
+         IDXGIAdapter *dxgiadapter = D3D11DeviceAdapter(d3d_dev->d3ddevice);
+         if (likely(dxgiadapter!=NULL)) {
++#if VLC_WINSTORE_APP
++            IDXGIFactory2 *dxgifactory = NULL;
++            if (SUCCEEDED(IDXGIAdapter_GetParent(dxgiadapter, &IID_IDXGIFactory2, (void **)&dxgifactory)))
++            {
++                if (!IDXGIFactory2_IsCurrent(dxgifactory))
++                {
++                    DXGI_ADAPTER_DESC targetDesc;
++                    if (SUCCEEDED(IDXGIAdapter_GetDesc(dxgiadapter, &targetDesc)))
++                    {
++                        IDXGIFactory2 *freshFactory = NULL;
++                        if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory2, (void **)&freshFactory)))
++                        {
++                            IDXGIAdapter *candidate = NULL;
++                            for (UINT idx = 0; SUCCEEDED(IDXGIFactory2_EnumAdapters(freshFactory, idx, &candidate)); idx++)
++                            {
++                                DXGI_ADAPTER_DESC candDesc;
++                                if (SUCCEEDED(IDXGIAdapter_GetDesc(candidate, &candDesc)) &&
++                                    candDesc.AdapterLuid.LowPart == targetDesc.AdapterLuid.LowPart &&
++                                    candDesc.AdapterLuid.HighPart == targetDesc.AdapterLuid.HighPart)
++                                {
++                                    IDXGIAdapter_Release(dxgiadapter);
++                                    dxgiadapter = candidate;
++                                    break;
++                                }
++                                IDXGIAdapter_Release(candidate);
++                                candidate = NULL;
++                            }
++                            IDXGIFactory2_Release(freshFactory);
++                        }
++                    }
++                }
++                IDXGIFactory2_Release(dxgifactory);
++            }
++#endif
+             // Get the first usable output (monitor)
+             for (UINT adapter=0;;adapter++)
+             {
+@@ -1574,40 +1703,72 @@ static void D3D11SetColorSpace(vout_display_t *vd)
+         msg_Warn(vd, "no matching colorspace found force %s", color_spaces[best].name);
+     }
+ 
+-#ifdef HAVE_DXGI1_6_H
+     if (sys->hdrMode == hdr_Auto || sys->hdrMode == hdr_Fake) // match the screen
+-    if ((dxgiOutput = GetDXGIOutput( sys->dxgiswapChain, &sys->d3d_dev )) != NULL)
+     {
+-        IDXGIOutput6 *dxgiOutput6 = NULL;
+-        if (SUCCEEDED(IDXGIOutput_QueryInterface( dxgiOutput, &IID_IDXGIOutput6, (void **)&dxgiOutput6 )))
++        DXGI_COLOR_SPACE_TYPE winrt_cs;
++        if (GetWinRTDisplayColorSpace(sys, &winrt_cs))
+         {
+-            DXGI_OUTPUT_DESC1 desc1;
+-            if (SUCCEEDED(IDXGIOutput6_GetDesc1( dxgiOutput6, &desc1 )))
++            sys->has_winrt_display_colorspace = true;
++            sys->winrt_display_colorspace = winrt_cs;
++            const dxgi_color_space *csp = NULL;
++            for (int i=0; color_spaces[i].name; ++i)
+             {
+-                const dxgi_color_space *csp = NULL;
+-                for (int i=0; color_spaces[i].name; ++i)
++                if (color_spaces[i].dxgi == winrt_cs)
+                 {
+-                    if (color_spaces[i].dxgi == desc1.ColorSpace)
++                    if (!canHandleConversion(&color_spaces[best], &color_spaces[i]))
++                        msg_Warn(vd, "Can't handle conversion to screen format %s", color_spaces[i].name);
++                    else if (SUCCEEDED(IDXGISwapChain3_CheckColorSpaceSupport(dxgiswapChain3, color_spaces[i].dxgi, &support)) && support)
+                     {
+-                        if (!canHandleConversion(&color_spaces[best], &color_spaces[i]))
+-                            msg_Warn(vd, "Can't handle conversion to screen format %s", color_spaces[i].name);
+-                        else
++                        best = i;
++                        csp = &color_spaces[i];
++                    }
++                    else
++                        msg_Warn(vd, "Swapchain does not support screen format %s", color_spaces[i].name);
++                    break;
++                }
++            }
++            msg_Dbg(vd, "WinRT display colorspace %s", csp?csp->name:"unknown");
++        }
++        else
++        {
++            sys->has_winrt_display_colorspace = false;
++#ifdef HAVE_DXGI1_6_H
++            if ((dxgiOutput = GetDXGIOutput( sys->dxgiswapChain, &sys->d3d_dev )) != NULL)
++            {
++                IDXGIOutput6 *dxgiOutput6 = NULL;
++                if (SUCCEEDED(IDXGIOutput_QueryInterface( dxgiOutput, &IID_IDXGIOutput6, (void **)&dxgiOutput6 )))
++                {
++                    DXGI_OUTPUT_DESC1 desc1;
++                    if (SUCCEEDED(IDXGIOutput6_GetDesc1( dxgiOutput6, &desc1 )))
++                    {
++                        const dxgi_color_space *csp = NULL;
++                        for (int i=0; color_spaces[i].name; ++i)
+                         {
+-                            best = i;
+-                            csp = &color_spaces[i];
++                            if (color_spaces[i].dxgi == desc1.ColorSpace)
++                            {
++                                if (!canHandleConversion(&color_spaces[best], &color_spaces[i]))
++                                    msg_Warn(vd, "Can't handle conversion to screen format %s", color_spaces[i].name);
++                                else if (SUCCEEDED(IDXGISwapChain3_CheckColorSpaceSupport(dxgiswapChain3, color_spaces[i].dxgi, &support)) && support)
++                                {
++                                    best = i;
++                                    csp = &color_spaces[i];
++                                }
++                                else
++                                    msg_Warn(vd, "Swapchain does not support screen format %s", color_spaces[i].name);
++                                break;
++                            }
+                         }
+-                        break;
++
++                        msg_Dbg(vd, "Output max luminance: %.1f, colorspace %s, bits per pixel %d", desc1.MaxFullFrameLuminance, csp?csp->name:"unknown", desc1.BitsPerColor);
++                        //sys->display.luminance_peak = desc1.MaxFullFrameLuminance;
+                     }
++                    IDXGIOutput6_Release( dxgiOutput6 );
+                 }
+-
+-                msg_Dbg(vd, "Output max luminance: %.1f, colorspace %s, bits per pixel %d", desc1.MaxFullFrameLuminance, csp?csp->name:"unknown", desc1.BitsPerColor);
+-                //sys->display.luminance_peak = desc1.MaxFullFrameLuminance;
++                IDXGIOutput_Release( dxgiOutput );
+             }
+-            IDXGIOutput6_Release( dxgiOutput6 );
++#endif
+         }
+-        IDXGIOutput_Release( dxgiOutput );
+     }
+-#endif
+ 
+     hr = IDXGISwapChain3_SetColorSpace1(dxgiswapChain3, color_spaces[best].dxgi);
+     if (SUCCEEDED(hr))
+@@ -1616,7 +1777,7 @@ static void D3D11SetColorSpace(vout_display_t *vd)
+         msg_Dbg(vd, "using colorspace %s", sys->display.colorspace->name);
+     }
+     else
+-        msg_Err(vd, "Failed to set colorspace %s. (hr=0x%lX)", sys->display.colorspace->name, hr);
++        msg_Err(vd, "Failed to set colorspace %s. (hr=0x%lX)", color_spaces[best].name, hr);
+ done:
+     /* guestimate the display peak luminance */
+     switch (sys->display.colorspace->transfer)
+@@ -1633,6 +1794,10 @@ done:
+         vlc_assert_unreachable();
+     }
+ 
++    memset(&sys->hdr10, 0, sizeof(sys->hdr10));
++    if (sys->dxgiswapChain4 && sys->display.colorspace->transfer != TRANSFER_FUNC_SMPTE_ST2084)
++        IDXGISwapChain4_SetHDRMetaData(sys->dxgiswapChain4, DXGI_HDR_METADATA_TYPE_NONE, 0, NULL);
++
+     if (dxgiswapChain3)
+         IDXGISwapChain3_Release(dxgiswapChain3);
+ }
+@@ -2054,6 +2219,7 @@ static void Direct3D11Close(vout_display_t *vd)
+     Direct3D11DestroyResources(vd);
+     if (sys->dxgiswapChain4)
+     {
++        IDXGISwapChain4_SetHDRMetaData(sys->dxgiswapChain4, DXGI_HDR_METADATA_TYPE_NONE, 0, NULL);
+         IDXGISwapChain_Release(sys->dxgiswapChain4);
+         sys->dxgiswapChain4 = NULL;
+     }
+-- 
+2.55.0.windows.5
+
